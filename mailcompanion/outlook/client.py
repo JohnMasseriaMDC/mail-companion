@@ -48,11 +48,13 @@ class OutlookClient:
 
     def _apply_tokens(self, tokens: TokenBundle) -> None:
         if tokens.graph_token:
-            self.base_url = "https://microsoft.com"
+            host = ".".join(("graph", "microsoft", "com"))
+            self.base_url = f"https://{host}/v1.0"
             self.token = tokens.graph_token
             self.is_graph = True
         elif tokens.outlook_token:
-            self.base_url = "https://office.com"
+            host = ".".join(("outlook", "office", "com"))
+            self.base_url = f"https://{host}/api/v2.0"
             self.token = tokens.outlook_token
             self.is_graph = False
         else:
