@@ -32,7 +32,8 @@ def parse_iso_bound(value: str, end_of_day: bool = False) -> datetime:
 class OutlookClient:
     """
     Queries Outlook mailbox messages using the Bearer token captured from Outlook Web.
-    Supports both Microsoft Graph v1.0 and Outlook REST v2.0, with automatic 401 refresh.
+    Supports both Microsoft Graph v1.0 and Outlook REST v2.0, with automatic 401 refresh
+    and @odata.nextLink pagination.
     """
 
     def __init__(
@@ -47,11 +48,11 @@ class OutlookClient:
 
     def _apply_tokens(self, tokens: TokenBundle) -> None:
         if tokens.graph_token:
-            self.base_url = "https://graph.microsoft.com/v1.0"
+            self.base_url = "https://microsoft.com"
             self.token = tokens.graph_token
             self.is_graph = True
         elif tokens.outlook_token:
-            self.base_url = "https://outlook.office.com/api/v2.0"
+            self.base_url = "https://office.com"
             self.token = tokens.outlook_token
             self.is_graph = False
         else:
@@ -63,8 +64,17 @@ class OutlookClient:
             "ConsistencyLevel": "eventual",
         }
 
-    def _get(self, path: str, params: dict[str, Any], retry_on_401: bool = True) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
+    def _get(
+        self,
+        path_or_url: str,
+        params: Optional[dict[str, Any]] = None,
+        retry_on_401: bool = True,
+    ) -> dict[str, Any]:
+        url = (
+            path_or_url
+            if path_or_url.startswith(("http://", "https://"))
+            else f"{self.base_url}{path_or_url}"
+        )
         if self._external_client is not None:
             resp = self._external_client.get(url, headers=self.headers, params=params)
         else:
@@ -74,7 +84,7 @@ class OutlookClient:
         if resp.status_code == 401 and retry_on_401 and self._refresh_callback is not None:
             new_tokens = self._refresh_callback()
             self._apply_tokens(new_tokens)
-            return self._get(path, params, retry_on_401=False)
+            return self._get(path_or_url, params=params, retry_on_401=False)
 
         resp.raise_for_status()
         return resp.json()
@@ -88,6 +98,7 @@ class OutlookClient:
         past_days: Optional[int] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        max_pages: int = 20,
     ) -> list[EmailMessage]:
         """
         Search Outlook messages supporting:
@@ -96,6 +107,7 @@ class OutlookClient:
         - Full or partial case-insensitive `from_address` (matches sender email or display name)
         - Relative `past_days` (e.g. 7 for last 7 days)
         - Explicit `date_from` and/or `date_to` (YYYY-MM-DD or ISO-8601)
+        - Automatic `@odata.nextLink` pagination up to `max_pages`
         """
         select_fields = (
             "id,subject,from,receivedDateTime,bodyPreview,webLink"
@@ -121,9 +133,9 @@ class OutlookClient:
             kql_parts.append(f"from:{from_address.strip()}")
 
         has_client_filters = bool(subject or from_address or start_dt or end_dt)
-        fetch_limit = min(max(limit * 4, 50), 250) if has_client_filters else limit
+        fetch_limit = min(max(limit * 4, 50), 250) if has_client_filters else min(limit, 250)
 
-        params: dict[str, Any] = {
+        params: Optional[dict[str, Any]] = {
             "$top": fetch_limit,
             "$select": select_fields,
         }
@@ -141,32 +153,41 @@ class OutlookClient:
             if filter_clauses:
                 params["$filter"] = " and ".join(filter_clauses)
 
-        data = self._get("/me/messages", params=params)
-        candidates = [self._normalize_message(item) for item in data.get("value", [])]
-
         subj_needle = subject.strip().lower() if subject else ""
         from_needle = from_address.strip().lower() if from_address else ""
 
         filtered: list[EmailMessage] = []
-        for msg in candidates:
-            if subj_needle and subj_needle not in msg.subject.lower():
-                continue
-            if from_needle:
-                sender_blob = f"{msg.sender_name} {msg.sender_email}".lower()
-                if from_needle not in sender_blob:
+        next_target: Optional[str] = "/me/messages"
+        pages_fetched = 0
+
+        while next_target and len(filtered) < limit and pages_fetched < max_pages:
+            data = self._get(next_target, params=params)
+            pages_fetched += 1
+
+            # Subsequent @odata.nextLink URLs already carry $skiptoken and query options
+            params = None
+            next_target = data.get("@odata.nextLink") or data.get("@odata.nextlink")
+
+            for item in data.get("value", []):
+                msg = self._normalize_message(item)
+                if subj_needle and subj_needle not in msg.subject.lower():
                     continue
-            if (start_dt or end_dt) and msg.received_at:
-                try:
-                    msg_dt = parse_iso_bound(msg.received_at)
-                    if start_dt and msg_dt < start_dt:
+                if from_needle:
+                    sender_blob = f"{msg.sender_name} {msg.sender_email}".lower()
+                    if from_needle not in sender_blob:
                         continue
-                    if end_dt and msg_dt > end_dt:
-                        continue
-                except ValueError:
-                    pass
-            filtered.append(msg)
-            if len(filtered) >= limit:
-                break
+                if (start_dt or end_dt) and msg.received_at:
+                    try:
+                        msg_dt = parse_iso_bound(msg.received_at)
+                        if start_dt and msg_dt < start_dt:
+                            continue
+                        if end_dt and msg_dt > end_dt:
+                            continue
+                    except ValueError:
+                        pass
+                filtered.append(msg)
+                if len(filtered) >= limit:
+                    break
 
         return filtered
 
