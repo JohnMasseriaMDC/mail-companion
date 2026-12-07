@@ -1,12 +1,12 @@
 from typing import Optional
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from mailcompanion.auth.browser_token import TokenManager
 from mailcompanion.outlook.client import OutlookClient
 from mailcompanion.outlook.summarizer import summarize_messages
 from mailcompanion.storage.database import MailDatabase
 
-mcp = FastMCP(
+mcp = MCPServer(
     "Mail Companion",
     instructions=(
         "Search, read, and summarize the user's personal or school Outlook mailbox. "
